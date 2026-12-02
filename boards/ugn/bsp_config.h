@@ -27,21 +27,23 @@
 #define BSP_DEVICE_MODE_STR  "UGN"
 
 /* ── CLI terminal — USB CDC ───────────────────────────────────────────────────
- * CLI over USB CDC (PA11/PA12). Display is USART1 (PA9/PA10); PC10/PC11 is SPI3.
+ * CLI over USB CDC (PA11/PA12). Display is LPUART1 (PC0 RX / PC1 TX); SPI2 on PB13-15.
  */
 #define BSP_CLI_Send(buf, len)   CDC_Transmit_FS((uint8_t*)(buf), (uint16_t)(len))
 #define BSP_CLI_Receive(pbyte)   CDC_CLI_Receive(pbyte)
 
 /* ── Display UART ────────────────────────────────────────────────────────────
- * USART1 (PA9/PA10) — bidirectional bridge to ESP32 display.
+ * LPUART1 (PC0 RX / PC1 TX) — bidirectional bridge to ESP32 display.
  * RX is interrupt-driven (see cli.c) -- no BSP_DISPLAY_Receive() macro;
  * a 1-byte polling read silently drops bytes when the main loop is briefly
  * elsewhere (confirmed on the bench), which the ISR-fed ring buffer avoids.
  */
-#define BSP_DISPLAY_Send(buf, len)   HAL_UART_Transmit(&huart1, (uint8_t*)(buf), (uint16_t)(len), 100)
+#define BSP_DISPLAY_UART_INSTNCE     (LPUART1)
+#define BSP_DISPLAY_UART             (&hlpuart1)
+#define BSP_DISPLAY_Send(buf, len)   HAL_UART_Transmit(&hlpuart1, (uint8_t*)(buf), (uint16_t)(len), 100)
 
 /* Display link transport (see Docs/spud_usb_displaylank.md):
- *   defined     -> UGN: the display hangs off USART1 (FPC). cli.c runs a
+ *   defined     -> UGN: the display hangs off LPUART1 (FPC). cli.c runs a
  *                  dedicated UART channel for it, always in machine mode.
  *   not defined -> SPUD: the display is a USB host on the same USB-C port a
  *                  PC uses; the USB channel switches to machine mode on the
@@ -50,13 +52,23 @@
  * display-flashing bridge in cli.c still references the UART directly.) */
 #define BSP_DISPLAY_LINK_UART 1
 
+/* Display UART monitor ('dispmon on|off' in the CLI): mirrors the display
+ * link onto the USB terminal (disp< received, disp> sent). Startup state:
+ * 1 = on, 0 = off. Only meaningful with BSP_DISPLAY_LINK_UART. */
+#define BSP_DISPLAY_MONITOR   0
+
 /* USB-C VBUS switching (usbc_port.c). Defined: the 5V regulator output that
  * reaches the USB-C VBUS is switched by Type-C detection -- on for a display
  * (Rd on CC), off for a PC (Rp on CC) or nothing. Not defined: 5V always on.
- * On UGN the same regulator (M6, enable PB0) also feeds the FPC connector,
+ * On UGN the same regulator (M6, enable PB10) also feeds the FPC connector,
  * so leave this undefined when the display hangs off the FPC instead of
- * USB-C. SPUD: dedicated VBUS load switch with reverse blocking. */
-#define BSP_USBC_VBUS_SWITCH  1
+ * USB-C. SPUD: dedicated VBUS load switch with reverse blocking.
+ *
+ * UGN: undefined -- the display is on the FPC and needs M6's 5V whether or
+ * not a PC is on the USB-C port. The EN port/pin below are still used by
+ * usbc_port.c (always-on path) and cli.c ('5v on/off', display sync, the
+ * display-flashing power cycle). */
+/* #define BSP_USBC_VBUS_SWITCH  1 */
 #define BSP_USBC_VBUS_EN_PORT M6_EN_GPIO_Port
 #define BSP_USBC_VBUS_EN_PIN  M6_EN_Pin
 
@@ -64,7 +76,7 @@
  * SPI3: PC10 (SCK), PC11 (MISO), PC12 (MOSI) — Mode 1 (CPOL=0, CPHA=1).
  * ADS1220 CS: PA4.  DAC8562S CS: PA3 (reserved for Spudkortet).
  */
-#define BSP_SPI_BUS         (&hspi3)
+#define BSP_SPI_BUS         (&hspi2)
 #define BSP_ADC_CS_PORT     ADC_CS_GPIO_Port
 #define BSP_ADC_CS_PIN      ADC_CS_Pin
 #define BSP_LASER_DAC8562S  1                  /* bsp_laser.c drives the DAC8562S */
@@ -76,8 +88,8 @@
  * Laser TEC (Spudkortet): PA4 freed up on spud by moving ADC_CS → DAC1_OUT1
  */
 #define BSP_DAC                 (&hdac1)
-#define BSP_DAC_CH_CRYSTAL      DAC_CHANNEL_2
-#define BSP_DAC_CH_LASER        DAC_CHANNEL_2  /* placeholder — spudkortet uses DAC1_CH1 (PA4) */
+#define BSP_DAC_CH_CRYSTAL      DAC_CHANNEL_1
+#define BSP_DAC_CH_LASER        DAC_CHANNEL_1  /* placeholder — spudkortet uses DAC1_CH1 (PA4) */
 
 /* ── TEC enable and polarity (UGN — TPS563252 programmable buck) ─────────────
  * TEC_EN (PC5): enable the TEC buck converter.
@@ -114,6 +126,25 @@
 #define BSP_TEC_FB_VREF_V    0.6f      /* TPS563252 internal FB reference --
                                          * NOT BSP_NTC_VREF_V, a different,
                                          * unrelated 2.9V rail (ADS1220 only) */
+
+/* ── TEC output sensing (STM32 ADCs -> BSP_TEC_Measure(), bsp_tec.c) ────────
+ * Same sense network as ~/temp/Laserfabriken (rev B):
+ *   TEC_IMEAS PB1 = ADC1_IN12: current sense, 1 V/A, divided 33k/(10k+33k)
+ *                              -> 0.767 V/A at the pin
+ *   TEC_VMEAS PB2 = ADC2_IN12: buck VOUT, divided 10k/(47k+10k) -> 0.175
+ * ADC full scale = VREF+, which VREFBUF drives to 2.9 V (main.c, SCALE2) on
+ * this LQFP64 part. (The temp copy computed with 3.3 V and added +0.05 V at
+ * the pin; that was before the ADCs were calibrated at startup. Set
+ * BSP_TEC_MEAS_OFFSET_V if the bench still shows a constant offset.) */
+#define BSP_TEC_IMEAS_ADC        (&hadc1)
+#define BSP_TEC_IMEAS_CH         ADC_CHANNEL_12  /* PB1 */
+#define BSP_TEC_VMEAS_ADC        (&hadc2)
+#define BSP_TEC_VMEAS_CH         ADC_CHANNEL_12  /* PB2 */
+#define BSP_TEC_IMEAS_V_PER_A    (33.0f / 43.0f)
+#define BSP_TEC_VMEAS_GAIN       (10.0f / 57.0f)
+#define BSP_ADC_VREF_V           2.9f
+#define BSP_TEC_MEAS_OFFSET_V    0.0f   /* volts at the ADC pin, added to every reading */
+#define BSP_TEC_MEAS_ZERO_CODES  5u     /* raw codes <= this read as 0 (as in the temp copy) */
 
 /* STM32 internal DAC's own reference -- standard STM32G4 default (no VREF+
  * override configured in dac.c), so DAC full-scale (code 4095) tracks VDDA,

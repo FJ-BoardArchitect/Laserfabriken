@@ -19,7 +19,7 @@
  * device in both cases.
  *
  * Only active when BSP_USBC_VBUS_SWITCH is defined (bsp_config.h): on UGN
- * the 5V regulator (M6_EN, PB0) feeds both the USB-C VBUS and the FPC
+ * the 5V regulator (M6_EN, PB10) feeds both the USB-C VBUS and the FPC
  * connector, so with an FPC-attached display this must stay off and the
  * 5V stays permanently on as before.
  *

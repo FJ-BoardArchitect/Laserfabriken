@@ -107,8 +107,9 @@
  * element's rating; 1.0 A is a cautious bench default. The converter itself
  * tops out at BSP_TEC_IOUT_AT_0V_A. */
 #define BSP_TEC_IMAX_A           1.0f
-#define BSP_TEC_MEAS_ADC         (&hadc2)
+#define BSP_TEC_VMEAS_ADC        (&hadc2)
 #define BSP_TEC_VMEAS_CH         ADC_CHANNEL_3   /* PA6 */
+#define BSP_TEC_IMEAS_ADC        (&hadc2)
 #define BSP_TEC_IMEAS_CH         ADC_CHANNEL_4   /* PA7 */
 #define BSP_TEC_FB_R14_OHM   150000.0f  /* UGN model, not valid on SPUD */
 #define BSP_TEC_FB_R15_OHM   33000.0f

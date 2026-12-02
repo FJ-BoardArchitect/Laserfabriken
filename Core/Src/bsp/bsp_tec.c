@@ -1,5 +1,6 @@
 #include "bsp_tec.h"
 #include "bsp_config.h"
+#include "tec_control.h"
 #include "dac.h"
 #include "stm32g4xx_hal.h"
 #include <stdint.h>
@@ -36,13 +37,21 @@
 // }
 
 
+/* ── Static variables ────────────────────────────────────────────────────────── */
+
+static uint8_t _polarity_state_ch[TEC_CHANNELS] = { POLARITY_INIT, POLARITY_INIT };
+static float _dac_val[TEC_CHANNELS] = { 0, 0 };
+static uint8_t _tec_enabled[TEC_CHANNELS] = { 0, 0 };
+
 /* ── Current-mode drive (SPUD: M2 TPS563252 wired as a current source) ──────
  * Iout = BSP_TEC_IOUT_AT_0V_A + BSP_TEC_IOUT_PER_V_A * VDAC, so more DAC
  * voltage means LESS current and VDAC >= IOUT_AT_0V/|PER_V| means none.
  * |PID output| 0..1 maps linearly onto 0..BSP_TEC_IMAX_A. */
-#if BSP_TEC_CURRENT_MODE
+#if defined(BSP_TEC_VMEAS_ADC) || BSP_TEC_CURRENT_MODE
 #include "adc.h"
+#endif
 
+#if BSP_TEC_CURRENT_MODE
 static float s_cmd_current_a;
 
 static float value_to_amps(float v)
@@ -61,14 +70,21 @@ static uint16_t amps_to_dac_code(float amps)
     return (uint16_t)(code > 4095u ? 4095u : code);
 }
 
-static float adc_read_volts(uint32_t channel)
+#endif /* BSP_TEC_CURRENT_MODE */
+
+/* ── TEC output sensing (boards with BSP_TEC_VMEAS_ADC: UGN, SPUD) ──────────
+ * One blocking single conversion per call (~40 us at 247.5 cycles). The
+ * ADCs are offset-calibrated once at startup (main.c, after VREFBUF). */
+#ifdef BSP_TEC_VMEAS_ADC
+#ifndef BSP_TEC_MEAS_OFFSET_V
+#define BSP_TEC_MEAS_OFFSET_V 0.0f
+#endif
+#ifndef BSP_TEC_MEAS_ZERO_CODES
+#define BSP_TEC_MEAS_ZERO_CODES 0u
+#endif
+
+static float adc_read_volts(ADC_HandleTypeDef *h, uint32_t channel)
 {
-    ADC_HandleTypeDef *h = BSP_TEC_MEAS_ADC;
-    static bool calibrated;
-    if (!calibrated) {
-        if (HAL_ADCEx_Calibration_Start(h, ADC_SINGLE_ENDED) != HAL_OK) return -1.0f;
-        calibrated = true;
-    }
     ADC_ChannelConfTypeDef c = {0};
     c.Channel      = channel;
     c.Rank         = ADC_REGULAR_RANK_1;
@@ -80,9 +96,13 @@ static float adc_read_volts(uint32_t channel)
     if (HAL_ADC_PollForConversion(h, 10) != HAL_OK) { HAL_ADC_Stop(h); return -1.0f; }
     uint32_t code = HAL_ADC_GetValue(h);
     HAL_ADC_Stop(h);
-    return (float)code / 4095.0f * BSP_ADC_VREF_V;
+    /* Readings at the very bottom are offset noise, not signal: report 0
+     * instead of a small constant (BSP_TEC_MEAS_ZERO_CODES). */
+    if (code <= BSP_TEC_MEAS_ZERO_CODES)
+        return 0.0f;
+    return (float)code / 4095.0f * BSP_ADC_VREF_V + BSP_TEC_MEAS_OFFSET_V;
 }
-#endif
+#endif /* BSP_TEC_VMEAS_ADC */
 
 float BSP_TEC_CommandedCurrent(void)
 {
@@ -95,24 +115,26 @@ float BSP_TEC_CommandedCurrent(void)
 
 bool BSP_TEC_Measure(float *volts, float *amps)
 {
-#if BSP_TEC_CURRENT_MODE
-    float v = adc_read_volts(BSP_TEC_VMEAS_CH);
-    float i = adc_read_volts(BSP_TEC_IMEAS_CH);
+#ifdef BSP_TEC_VMEAS_ADC
+    float v = adc_read_volts(BSP_TEC_VMEAS_ADC, BSP_TEC_VMEAS_CH);
+    float i = adc_read_volts(BSP_TEC_IMEAS_ADC, BSP_TEC_IMEAS_CH);
     if (v < 0.0f || i < 0.0f) { *volts = -1.0f; *amps = -1.0f; return false; }
     *volts = v / BSP_TEC_VMEAS_GAIN;
     *amps  = i / BSP_TEC_IMEAS_V_PER_A;
+    /* The sense network only sees magnitudes; the direction is set by the
+     * POLARITY pin. Report cooling as negative (crystal channel, the one
+     * the sense network sits on). Callers must use the return value, not a
+     * negative reading, to detect a failed read. */
+    if (_polarity_state_ch[TEC_CRYSTAL] == POLARITY_COOL) {
+        *volts = -*volts;
+        *amps  = -*amps;
+    }
     return true;
 #else
     *volts = -1.0f; *amps = -1.0f;
     return false;
 #endif
 }
-
-/* ── Static variables ────────────────────────────────────────────────────────── */
-
-static uint8_t _polarity_state_ch[TEC_CHANNELS] = { POLARITY_INIT, POLARITY_INIT };
-static float _dac_val[TEC_CHANNELS] = { 0, 0 };
-static uint8_t _tec_enabled[TEC_CHANNELS] = { 0, 0 };
 
 /* ── Public API ──────────────────────────────────────────────────────────────── */
 
@@ -191,18 +213,24 @@ void BSP_TEC_SetOutput(TecChannel_t ch)
         HAL_GPIO_WritePin(TEC_EN_GPIO_Port, TEC_EN_Pin, GPIO_PIN_RESET);
         polarity_state = POLARITY_RUN;
     } else {
+
 #if BSP_TEC_CURRENT_MODE
         s_cmd_current_a = value_to_amps(value);
         dac_code = amps_to_dac_code(s_cmd_current_a);
-#else
-        if (value < 0.0f) {
-            value = -value; // Make value positive for DAC calculation
-        }
-        if (value > 1.0f) value = 1.0f;
-
-        dac_code = 4095u - (uint16_t)(value * 4095.0f);
-#endif
         BSP_TEC_SetRawDAC(dac_code);
+#else
+        if (g_tec_manual_test) {
+            // In manual test mode, the DAC value is set directly by the CLI
+            BSP_TEC_SetRawDAC((uint16_t)((value < 0.0f ? -value : value)));
+        } else {
+            if (value < 0.0f) {
+                value = -value; // Make value positive for DAC calculation
+            }
+            if (value > 1.0f) value = 1.0f;
+            dac_code = TEC_DAC_MAX - (uint16_t)(value * (TEC_DAC_MAX - TEC_DAC_MIN));
+            BSP_TEC_SetRawDAC(dac_code);
+        }
+#endif
     }
     _polarity_state_ch[ch] = polarity_state;
 }

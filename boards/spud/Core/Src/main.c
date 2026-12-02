@@ -133,6 +133,17 @@ int main(void)
       }
   }
 
+  /* ADC offset self-calibration, once at startup. Done here, not in
+   * MX_ADCx_Init(): VREF+ comes from VREFBUF, enabled just above, and the
+   * calibration must run with VREF+ up and stable. The ADCs are still
+   * disabled at this point (HAL_ADC_Init leaves them off, regulator on), as
+   * HAL_ADCEx_Calibration_Start() requires. Single-ended: every ADC input
+   * on this board is single-ended. */
+  if (HAL_ADCEx_Calibration_Start(&hadc2, ADC_SINGLE_ENDED) != HAL_OK)
+  {
+    Error_Handler();
+  }
+
   UartRx_Init(); /* DMA + IDLE reception on the laser and stage UARTs */
   USBC_Init();   /* 5V on USB-C VBUS only for a detected display */
   TEC_Control_Init();

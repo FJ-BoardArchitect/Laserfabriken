@@ -322,8 +322,14 @@ static bool cmd_tec(bringup_out_fn out, void *ctx)
     OUT("     current mode: Iout = %.2f A - VDAC -> model %.3f A at this DAC, commanded %.3f A, Imax %.2f A\r\n",
         BSP_TEC_IOUT_AT_0V_A, BSP_TEC_IOUT_AT_0V_A + BSP_TEC_IOUT_PER_V_A * vdac,
         BSP_TEC_CommandedCurrent(), BSP_TEC_IMAX_A);
-    if (ok) OUT("     measured: V=%.3f V  I=%.3f A  (ADC2 Vmeas/Imeas)\r\n", v, a);
-    else    out(ctx, "     measured: ADC2 read failed\r\n");
+    if (ok) OUT("     measured: V=%.3f V  I=%.3f A  (ADC Vmeas/Imeas)\r\n", v, a);
+    else    out(ctx, "     measured: ADC read failed\r\n");
+#elif defined(BSP_TEC_VMEAS_ADC)
+    {
+        float v, a;
+        if (BSP_TEC_Measure(&v, &a)) OUT("     measured: V=%.3f V  I=%.3f A  (ADC Vmeas/Imeas)\r\n", v, a);
+        else                         out(ctx, "     measured: ADC read failed\r\n");
+    }
 #endif
     return true;
 }

@@ -18,10 +18,12 @@
 /* USER CODE END Header */
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
+#include "adc.h"
 #include "dac.h"
+#include "dma.h"
+#include "usart.h"
 #include "spi.h"
 #include "ucpd.h"
-#include "usart.h"
 #include "usb_device.h"
 #include "gpio.h"
 
@@ -95,11 +97,14 @@ int main(void)
 
   /* Initialize all configured peripherals */
   MX_GPIO_Init();
-  MX_DAC1_Init();
-  MX_SPI3_Init();
-  MX_USART1_UART_Init();
+  MX_DMA_Init();
   MX_USB_Device_Init();
   MX_UCPD1_Init();
+  MX_LPUART1_UART_Init();
+  MX_SPI2_Init();
+  MX_ADC1_Init();
+  MX_ADC2_Init();
+  MX_DAC1_Init();
   /* USER CODE BEGIN 2 */
   /* Enable the STM32's internal VREFBUF and drive it out on VREF+, which is
    * wired on this board to the ADS1220's REFP0 (net "V2.9"). Without this,
@@ -125,6 +130,21 @@ int main(void)
           if ((HAL_GetTick() - vrefbuf_start) > 10u)
               break;
       }
+  }
+
+  /* ADC offset self-calibration, once at startup. Done here, not in
+   * MX_ADCx_Init(): VREF+ comes from VREFBUF, enabled just above, and the
+   * calibration must run with VREF+ up and stable. The ADCs are still
+   * disabled at this point (HAL_ADC_Init leaves them off, regulator on), as
+   * HAL_ADCEx_Calibration_Start() requires. Single-ended: every ADC input
+   * on this board is single-ended. */
+  if (HAL_ADCEx_Calibration_Start(&hadc1, ADC_SINGLE_ENDED) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  if (HAL_ADCEx_Calibration_Start(&hadc2, ADC_SINGLE_ENDED) != HAL_OK)
+  {
+    Error_Handler();
   }
 
   USBC_Init();   /* 5V on USB-C VBUS only for a detected display */

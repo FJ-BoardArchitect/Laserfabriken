@@ -17,6 +17,8 @@ typedef enum {
     POLARITY_RUN = 3,
 } PolarityState_t;
 
+#define TEC_DAC_MAX (4095u - 529u)
+#define TEC_DAC_MIN (1024u) // Limit max current during tests
 
 /* Enable the TEC buck converter and zero the output. Call once per channel at startup. */
 void BSP_TEC_Init(TecChannel_t ch);
@@ -51,9 +53,10 @@ void BSP_TEC_Disable(TecChannel_t ch);
  * loop is asking for right now, in amps (0 while inert). 0 on other boards. */
 float BSP_TEC_CommandedCurrent(void);
 
-/* Current-mode boards: measure the converter's output voltage and current
- * (Vmeas/Imeas dividers on ADC2). Returns false (and -1 values) on boards
- * without the sense network. */
+/* Measure the TEC converter's output voltage (V) and current (A) with the
+ * STM32 ADCs (Vmeas/Imeas dividers; BSP_TEC_VMEAS_ADC/IMEAS_ADC in
+ * bsp_config.h: UGN ADC2/ADC1, SPUD ADC2). Returns false (and -1 values) on
+ * a failed read or on boards without the sense network. */
 bool BSP_TEC_Measure(float *volts, float *amps);
 
 /* Read the buck converter's PG (power-good) pin.

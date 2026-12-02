@@ -146,11 +146,11 @@ void USBC_DebugCC(uint8_t *cc1, uint8_t *cc2, bool *source_role)
 
 void USBC_Init(void)
 {
-    HAL_GPIO_WritePin(M6_EN_GPIO_Port, M6_EN_Pin, GPIO_PIN_SET);
+    HAL_GPIO_WritePin(BSP_USBC_VBUS_EN_PORT, BSP_USBC_VBUS_EN_PIN, GPIO_PIN_SET);
 }
 void        USBC_Process(void)  {}
 UsbcState_t USBC_GetState(void) { return USBC_UNATTACHED; }
-bool        USBC_Is5VOn(void)   { return HAL_GPIO_ReadPin(M6_EN_GPIO_Port, M6_EN_Pin) == GPIO_PIN_SET; }
+bool        USBC_Is5VOn(void)   { return HAL_GPIO_ReadPin(BSP_USBC_VBUS_EN_PORT, BSP_USBC_VBUS_EN_PIN) == GPIO_PIN_SET; }
 bool        USBC_Enabled(void)  { return false; }
 void USBC_DebugCC(uint8_t *cc1, uint8_t *cc2, bool *source_role) { *cc1 = *cc2 = 0; *source_role = false; }
 

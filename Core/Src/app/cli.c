@@ -18,6 +18,9 @@
 #include <stdarg.h>
 #include <stdlib.h>
 #include <stdbool.h>
+#ifdef BSP_DISPLAY_LINK_UART
+#include "usart.h"
+#endif
 
 extern USBD_HandleTypeDef hUsbDeviceFS;   /* usb_device.c -- for the configured check in usb_send() */
 
@@ -34,7 +37,7 @@ extern USBD_HandleTypeDef hUsbDeviceFS;   /* usb_device.c -- for the configured 
  * process_line() replies on the channel the command came from, so the
  * display gets its answers and the terminal gets its own, never crossed.
  *
- * On UGN there are two channels: USB-CDC (terminal) and USART1 (display,
+ * On UGN there are two channels: USB-CDC (terminal) and LPUART1 (display,
  * permanently in machine mode). On SPUD the display is itself a USB host on
  * the same CDC port a PC would use, so there is only the USB channel and the
  * mode is decided at runtime: it starts human, switches to machine when the
@@ -61,7 +64,7 @@ static uint32_t s_disp_rx_count;
 static uint8_t  s_disp_rx_last;
 
 /* ── Interrupt-driven display UART RX ────────────────────────────────────
- * USART1's RX buffer is only 1 byte deep (FIFO disabled, usart.c). Polling
+ * The display UART's RX buffer is only 1 byte deep (FIFO disabled, usart.c). Polling
  * it from CLI_Process() (HAL_UART_Receive, Timeout=0) silently drops any
  * byte that arrives while the main loop is briefly elsewhere -- confirmed
  * on the bench: multi-line bursts from the display consistently lost
@@ -69,9 +72,9 @@ static uint8_t  s_disp_rx_last;
  * TEC_Control_Tick()'s SPI transactions. HAL_UART_RxCpltCallback() grabs
  * each byte into this ring buffer the instant it arrives via interrupt,
  * independent of what the main loop is doing, which removes that window
- * structurally instead of just narrowing it. Requires USART1's NVIC
- * interrupt enabled in CubeMX (Pinout & Configuration -> USART1 -> NVIC
- * Settings -> USART1 global interrupt). */
+ * structurally instead of just narrowing it. Requires the display UART's
+ * NVIC interrupt enabled in CubeMX (UGN: Pinout & Configuration -> LPUART1
+ * -> NVIC Settings -> LPUART1 global interrupt). */
 #ifdef BSP_DISPLAY_LINK_UART
 #define DISP_RX_RING_SIZE 128
 static volatile uint8_t  s_disp_rx_ring[DISP_RX_RING_SIZE];
@@ -81,27 +84,27 @@ static uint8_t            s_disp_rx_isr_byte;
 
 void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
 {
-    if (huart->Instance == USART1) {
+    if (huart->Instance == BSP_DISPLAY_UART_INSTNCE) {
         uint16_t next = (uint16_t)((s_disp_rx_head + 1u) % DISP_RX_RING_SIZE);
         if (next != s_disp_rx_tail) {
             s_disp_rx_ring[s_disp_rx_head] = s_disp_rx_isr_byte;
             s_disp_rx_head = next;
         } /* ring full (CLI_Process() not keeping up at all) -- drop rather
              than overwrite unread data */
-        HAL_UART_Receive_IT(&huart1, &s_disp_rx_isr_byte, 1);
+        HAL_UART_Receive_IT(BSP_DISPLAY_UART, &s_disp_rx_isr_byte, 1);
     }
 }
 
 void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
 {
-    if (huart->Instance == USART1) {
-        __HAL_UART_CLEAR_OREFLAG(&huart1);
-        __HAL_UART_CLEAR_NEFLAG(&huart1);
-        __HAL_UART_CLEAR_FEFLAG(&huart1);
-        __HAL_UART_CLEAR_PEFLAG(&huart1);
+    if (huart->Instance == BSP_DISPLAY_UART_INSTNCE) {
+        __HAL_UART_CLEAR_OREFLAG(BSP_DISPLAY_UART);
+        __HAL_UART_CLEAR_NEFLAG(BSP_DISPLAY_UART);
+        __HAL_UART_CLEAR_FEFLAG(BSP_DISPLAY_UART);
+        __HAL_UART_CLEAR_PEFLAG(BSP_DISPLAY_UART);
         /* HAL aborts the pending receive on error -- re-arm it or RX stops
          * permanently, same failure mode the old polling code hit. */
-        HAL_UART_Receive_IT(&huart1, &s_disp_rx_isr_byte, 1);
+        HAL_UART_Receive_IT(BSP_DISPLAY_UART, &s_disp_rx_isr_byte, 1);
     }
 }
 
@@ -147,18 +150,92 @@ static bool usb_pop(uint8_t *out)
 static cli_chan_t s_usb = { usb_pop, usb_send, false, false, {0}, 0 };
 
 #ifdef BSP_DISPLAY_LINK_UART
+/* ── Display UART monitor ('dispmon on|off') ─────────────────────────────
+ * Mirrors the display link onto the USB terminal, one line per message:
+ *   disp< ...   received from the display (raw, before line parsing, so
+ *               garbage and unterminated bytes show up too)
+ *   disp> ...   sent to the display
+ * Non-printable bytes are shown as \xNN. A partial line is flushed after
+ * DISPMON_IDLE_MS without new bytes. Each output line is kept within one
+ * 64-byte USB FS packet, so longer messages wrap onto several lines.
+ * Nothing is shown while the USB channel is in machine mode, and the
+ * display-flashing bridge (raw relay) bypasses it. Startup state:
+ * BSP_DISPLAY_MONITOR in bsp_config.h. */
+#ifndef BSP_DISPLAY_MONITOR
+#define BSP_DISPLAY_MONITOR 0
+#endif
+#define DISPMON_PREFIX_LEN 6u     /* "disp< " */
+#define DISPMON_TEXT_MAX   54u    /* prefix + text + "\r\n" <= 64 */
+#define DISPMON_IDLE_MS    20u
+
+typedef struct {
+    char     out[DISPMON_PREFIX_LEN + DISPMON_TEXT_MAX + 2u];
+    uint16_t len;                 /* text bytes after the prefix */
+    uint32_t last_ms;
+} dispmon_t;
+
+static bool      s_dispmon_on = (BSP_DISPLAY_MONITOR != 0);
+static dispmon_t s_dispmon_rx = { .out = "disp< " };
+static dispmon_t s_dispmon_tx = { .out = "disp> " };
+
+static void dispmon_flush(dispmon_t *m)
+{
+    if (m->len == 0u)
+        return;
+    uint16_t n = (uint16_t)(DISPMON_PREFIX_LEN + m->len);
+    m->out[n++] = '\r';
+    m->out[n++] = '\n';
+    if (!s_usb.machine)
+        usb_send(m->out, n);
+    m->len = 0;
+}
+
+static void dispmon_byte(dispmon_t *m, uint8_t b)
+{
+    m->last_ms = HAL_GetTick();
+    if (b == '\n') { dispmon_flush(m); return; }
+    if (b == '\r') return;
+    char *t = &m->out[DISPMON_PREFIX_LEN];
+    if (b >= 0x20u && b < 0x7Fu) {
+        if (m->len + 1u > DISPMON_TEXT_MAX) dispmon_flush(m);
+        t[m->len++] = (char)b;
+    } else {
+        static const char hex[] = "0123456789ABCDEF";
+        if (m->len + 4u > DISPMON_TEXT_MAX) dispmon_flush(m);
+        t[m->len++] = '\\';
+        t[m->len++] = 'x';
+        t[m->len++] = hex[b >> 4];
+        t[m->len++] = hex[b & 0x0Fu];
+    }
+}
+
+/* Flush partial lines that have gone quiet. Called from CLI_Process(). */
+static void dispmon_idle(void)
+{
+    uint32_t now = HAL_GetTick();
+    if (s_dispmon_rx.len && now - s_dispmon_rx.last_ms >= DISPMON_IDLE_MS) dispmon_flush(&s_dispmon_rx);
+    if (s_dispmon_tx.len && now - s_dispmon_tx.last_ms >= DISPMON_IDLE_MS) dispmon_flush(&s_dispmon_tx);
+}
+
 static bool uart_pop(uint8_t *out)
 {
     if (!disp_rx_pop(out))
         return false;
     s_disp_rx_count++;
     s_disp_rx_last = *out;
+    if (s_dispmon_on)
+        dispmon_byte(&s_dispmon_rx, *out);
     return true;
 }
 
 static void uart_send(const void *buf, uint16_t len)
 {
     BSP_DISPLAY_Send(buf, len);
+    if (s_dispmon_on) {
+        const uint8_t *p = (const uint8_t *)buf;
+        for (uint16_t i = 0; i < len; i++)
+            dispmon_byte(&s_dispmon_tx, p[i]);
+    }
 }
 
 static cli_chan_t s_uart = { uart_pop, uart_send, true, true, {0}, 0 };
@@ -536,6 +613,9 @@ static void process_line(cli_chan_t *ch, char *line)
                  "  display mode auto      — cancel override, resume BSP_DEVICE_MODE_STR\r\n"
                  "  usbc                  — USB-C detection state (5V on VBUS only for a display)\r\n"
                  "  status\r\n"
+#ifdef BSP_DISPLAY_LINK_UART
+                 "  dispmon on|off        — mirror display UART traffic here (disp< rx, disp> tx)\r\n"
+#endif
                  "  get all               — the display state as protocol lines\r\n"
                  "  hello                 — handshake reply (board, fw, proto)\r\n"
                  "  save\r\n"
@@ -582,6 +662,14 @@ static void process_line(cli_chan_t *ch, char *line)
                       (double)BSP_TEC_CommandedCurrent(), (double)BSP_TEC_IMAX_A, (double)tv, (double)ta,
                       HAL_GPIO_ReadPin(BSP_TEC_EN_PORT, BSP_TEC_EN_PIN) == GPIO_PIN_SET,
                       BSP_TEC_PowerGood());
+        }
+#elif defined(BSP_TEC_VMEAS_ADC)
+        {
+            float tv, ta;
+            if (BSP_TEC_Measure(&tv, &ta))
+                cli_sendf(ch, "  TEC measured: V=%.2f V  I=%.3f A\r\n", (double)tv, (double)ta);
+            else
+                cli_send(ch, "  TEC measured: ADC read failed\r\n");
         }
 #endif
 
@@ -653,6 +741,9 @@ static void process_line(cli_chan_t *ch, char *line)
                   s_bridge_active ? "ACTIVE (flashing)"
                   : (s_bridge_seq_state != BRIDGE_SEQ_NONE) ? "power-cycling"
                   : "idle");
+#ifdef BSP_DISPLAY_LINK_UART
+        cli_sendf(ch, "Display monitor: %s\r\n", s_dispmon_on ? "on" : "off");
+#endif
         return;
     }
 
@@ -705,6 +796,21 @@ static void process_line(cli_chan_t *ch, char *line)
         cli_send(ch, "OK laser disabled\r\n");
         return;
     }
+
+#ifdef BSP_DISPLAY_LINK_UART
+    /* dispmon [on|off] -- display UART monitor (see dispmon_byte()) */
+    if (strcmp(line, "dispmon") == 0 || strcmp(line, "dispmon on") == 0 || strcmp(line, "dispmon off") == 0) {
+        if (strcmp(line, "dispmon on") == 0) {
+            s_dispmon_on = true;
+        } else if (strcmp(line, "dispmon off") == 0) {
+            s_dispmon_on = false;
+            s_dispmon_rx.len = 0;
+            s_dispmon_tx.len = 0;
+        }
+        cli_sendf(ch, "Display monitor: %s\r\n", s_dispmon_on ? "on" : "off");
+        return;
+    }
+#endif
 
     /* 5v on / 5v off */
     if ((strcmp(line, "5v on") == 0 || strcmp(line, "5v off") == 0) && USBC_Enabled()) {
@@ -1277,7 +1383,7 @@ static void chan_pump(cli_chan_t *ch)
 void CLI_Init(void)
 {
 #ifdef BSP_DISPLAY_LINK_UART
-    HAL_UART_Receive_IT(&huart1, &s_disp_rx_isr_byte, 1);
+    HAL_UART_Receive_IT(BSP_DISPLAY_UART, &s_disp_rx_isr_byte, 1);
 #endif
 #ifdef CLI_RTT
     RTT_Init();
@@ -1308,18 +1414,23 @@ void CLI_Process(void)
         }
         if (banner_armed && (int32_t)(HAL_GetTick() - banner_at) >= 0) {
             banner_armed = 0;
-            if (!s_usb.machine)   /* never to the display */
+            /* Never to the display, and never into the display-flashing
+             * bridge: esptool opening the port raises DTR, and a banner
+             * 150 ms later lands in the middle of its SLIP stream
+             * ("Invalid head of packet (0x0D)"). Dropped, not deferred. */
+            if (!s_usb.machine && !s_bridge_active && s_bridge_seq_state == BRIDGE_SEQ_NONE)
                 banner(&s_usb);
         }
     }
 
     bridge_seq_tick();
-    if (Bringup_Monitor(cli_terminal_out, NULL) > 0)
+    /* Unsolicited bring-up output would corrupt the bridge relay the same way. */
+    if (!s_bridge_active && Bringup_Monitor(cli_terminal_out, NULL) > 0)
         cli_terminal_out(NULL, "> ");     /* fresh prompt after unsolicited lines */
 
     if (s_bridge_active) {
         /* Raw byte relay between the PC (USB-CDC) and the ESP32's ROM
-         * bootloader (USART1) while it's held in download mode -- returns
+         * bootloader (display UART) while it's held in download mode -- returns
          * before any of the normal CLI handling below runs this call.
          * Fault notifications, line buffering, process_line(),
          * cli_sync_display() are all skipped for as long as this is
@@ -1403,11 +1514,13 @@ void CLI_Process(void)
     CDC_CLI_ResumeIfRoom();
 
 #ifdef BSP_DISPLAY_LINK_UART
-    /* UGN display: USART1 channel. Bytes are captured by
+    /* UGN display: LPUART1 channel. Bytes are captured by
      * HAL_UART_RxCpltCallback() into a ring buffer the instant they arrive
      * (interrupt-driven, see top of file) -- this just consumes what's
      * already been captured, no direct UART access here. */
     chan_pump(&s_uart);
+    if (s_dispmon_on)
+        dispmon_idle();
 #endif
 
     // Sync display state at a fixed interval (50 ms) to avoid flooding the display with updates
